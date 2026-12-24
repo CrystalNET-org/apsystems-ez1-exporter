@@ -98,9 +98,14 @@ func fetch[T any](c *ez1Client, path string) (T, error) {
 // would be actively misleading. The energy counters (E1/E2/Te1/Te2) are
 // cumulative and only ever move forward, so they keep their last known-good
 // value instead of being zeroed, which would show up as a false dip.
+//
+// Right after a start there is no last known-good value yet. If that happens
+// at night, the first real reading only arrives at dawn, so polled tells the
+// collector to leave the energy counters out until then.
 type outputSnapshot struct {
 	mu       sync.RWMutex
 	data     outputData
+	polled   bool // at least one successful poll since the exporter started
 	ok       bool
 	daylight bool
 	updated  time.Time
@@ -109,7 +114,7 @@ type outputSnapshot struct {
 func (s *outputSnapshot) setSuccess(data outputData, daylight bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.data, s.ok, s.daylight, s.updated = data, true, daylight, time.Now()
+	s.data, s.polled, s.ok, s.daylight, s.updated = data, true, true, daylight, time.Now()
 }
 
 // setPowerUnknown records a poll failure or a night-time skip: P1/P2 are
@@ -119,6 +124,13 @@ func (s *outputSnapshot) setPowerUnknown(ok, daylight bool) {
 	defer s.mu.Unlock()
 	s.data.P1, s.data.P2 = 0, 0
 	s.ok, s.daylight, s.updated = ok, daylight, time.Now()
+}
+
+// hasEnergy reports whether the energy counters hold a real reading.
+func (s *outputSnapshot) hasEnergy() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.polled
 }
 
 func (s *outputSnapshot) get() (outputData, bool, bool, time.Time) {
@@ -288,14 +300,19 @@ func (col *collector) Collect(ch chan<- prometheus.Metric) {
 	// always emitted, never omitted: power is explicitly zeroed by the
 	// poller on both failure and night-time skip (see outputSnapshot's
 	// doc comment), so there's no stale power reading to worry about here.
-	// The energy counters below deliberately keep their last known-good
-	// value instead of being zeroed alongside power.
 	ch <- prometheus.MustNewConstMetric(col.powerWatts, prometheus.GaugeValue, output.P1, "1")
 	ch <- prometheus.MustNewConstMetric(col.powerWatts, prometheus.GaugeValue, output.P2, "2")
-	ch <- prometheus.MustNewConstMetric(col.energySinceStartup, prometheus.GaugeValue, output.E1, "1")
-	ch <- prometheus.MustNewConstMetric(col.energySinceStartup, prometheus.GaugeValue, output.E2, "2")
-	ch <- prometheus.MustNewConstMetric(col.energyLifetime, prometheus.GaugeValue, output.Te1, "1")
-	ch <- prometheus.MustNewConstMetric(col.energyLifetime, prometheus.GaugeValue, output.Te2, "2")
+
+	// The energy counters deliberately keep their last known-good value
+	// instead of being zeroed alongside power. Before the first successful
+	// poll there is none: a 0 here would look like a counter reset, and the
+	// jump back to the real value like hundreds of kWh produced at once.
+	if col.output.hasEnergy() {
+		ch <- prometheus.MustNewConstMetric(col.energySinceStartup, prometheus.GaugeValue, output.E1, "1")
+		ch <- prometheus.MustNewConstMetric(col.energySinceStartup, prometheus.GaugeValue, output.E2, "2")
+		ch <- prometheus.MustNewConstMetric(col.energyLifetime, prometheus.GaugeValue, output.Te1, "1")
+		ch <- prometheus.MustNewConstMetric(col.energyLifetime, prometheus.GaugeValue, output.Te2, "2")
+	}
 
 	if !statusOK {
 		return
